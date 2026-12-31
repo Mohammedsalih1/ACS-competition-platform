@@ -105,6 +105,29 @@ export async function api(path, options = {}) {
   return body?.meta ? { ...body.data, meta: body.meta } : body.data;
 }
 
+function parseDownloadFilename(disposition) {
+  if (!disposition) return null;
+
+  const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+
+  const plainMatch = disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+  const raw = plainMatch?.[1] || plainMatch?.[2];
+  if (!raw) return null;
+
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 // Downloads a binary endpoint with the same auth logic
 // as api(), then triggers a browser save. Kept separate from api() because
 // the response body is a blob, not JSON.
@@ -116,13 +139,28 @@ export async function downloadFile(path) {
     });
 
   let response = await send();
+  let errorBody = null;
 
   if (response.status === 401) {
-    const body = await response.clone().json().catch(() => null);
-    if (body?.error?.code === 'TOKEN_EXPIRED') {
-      await refreshTokens();
-      response = await send();
+    errorBody = await response.clone().json().catch(() => null);
+    if (errorBody?.error?.code === 'TOKEN_EXPIRED') {
+      try {
+        await refreshTokens();
+        response = await send();
+        errorBody = null;
+      } catch {
+        accessToken = null;
+        window.location.assign('/login');
+        throw new Error('Session expired');
+      }
     }
+  }
+
+  if (response.status === 401) {
+    const body = errorBody ?? (await response.json().catch(() => null));
+    accessToken = null;
+    window.location.assign('/login');
+    throw Object.assign(new Error(body?.error?.message || 'Session expired'), body?.error);
   }
 
   if (!response.ok) {
@@ -132,8 +170,7 @@ export async function downloadFile(path) {
 
   const blob = await response.blob();
   const disposition = response.headers.get('Content-Disposition') || '';
-  const match = disposition.match(/filename="?([^"]+)"?/);
-  const filename = match ? decodeURIComponent(match[1]) : 'submission.zip';
+  const filename = parseDownloadFilename(disposition) || 'submission.zip';
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -142,7 +179,7 @@ export async function downloadFile(path) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export { refreshTokens };

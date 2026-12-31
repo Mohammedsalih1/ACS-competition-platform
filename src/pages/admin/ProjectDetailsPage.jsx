@@ -3,14 +3,17 @@ import { Link, useParams } from 'react-router-dom';
 import { api, downloadFile } from '../../api/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { ArrowLeft, CheckCircle2, Download, ExternalLink } from 'lucide-react';
+import { AlertCircle, ArrowLeft, CheckCircle2, Download, ExternalLink, Loader2 } from 'lucide-react';
 
 export default function ProjectDetailsPage() {
   const { projectId } = useParams();
   const [project, setProject] = useState(null);
   const [evaluationData, setEvaluationData] = useState(null);
   const [message, setMessage] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
 
   const load = useCallback(() => Promise.all([
     api(`/submissions/${projectId}`),
@@ -30,6 +33,18 @@ export default function ProjectDetailsPage() {
       await load();
     } catch (err) {
       setMessage(err.message);
+    }
+  };
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    setDownloadError('');
+    try {
+      await downloadFile(`/submissions/${projectId}/download`);
+    } catch (err) {
+      setDownloadError(err?.message || 'Download failed. Please try again.');
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -75,13 +90,20 @@ export default function ProjectDetailsPage() {
               </Button>
             )}
             {project.files?.length > 0 && (
-              <Button variant="outline" onClick={() => downloadFile(`/submissions/${project.id}/download`)}>
-                <Download />Download ZIP
+              <Button variant="outline" onClick={handleDownload} disabled={downloading}>
+                {downloading ? <Loader2 className="animate-spin" /> : <Download />}
+                {downloading ? 'Downloading…' : 'Download ZIP'}
               </Button>
             )}
           </div>
         )}
       </header>
+      {downloadError && (
+        <Alert variant="destructive">
+          <AlertCircle />
+          <AlertDescription>{downloadError}</AlertDescription>
+        </Alert>
+      )}
       {message && <p className="rounded-xl border bg-white p-4 text-sm">{message}</p>}
 
       <div className="grid gap-6 xl:grid-cols-[1.1fr_.9fr]">

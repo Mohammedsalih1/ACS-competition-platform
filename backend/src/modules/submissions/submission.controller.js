@@ -1,4 +1,6 @@
 import fs from "fs/promises";
+import path from "path";
+import { pipeline } from "stream/promises";
 import * as submissionService from "./submission.service.js";
 import * as r2Service from "../../services/r2.service.js";
 import { logger } from "../../utils/logger.js";
@@ -99,39 +101,106 @@ export const updateSubmissionStatus = async (req, res) => {
   return sendSuccess(res, { submission });
 };
 
+const buildContentDisposition = (fileName) => {
+  const cleaned = String(fileName || "project.zip").replace(/[\r\n]/g, "").trim() || "project.zip";
+  const asciiFallback = cleaned.replace(/[^\x20-\x7E]|["\\]/g, "_") || "project.zip";
+  const encodedUtf8 = encodeURIComponent(cleaned).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+};
+
+const setZipDownloadHeaders = (res, fileName, contentLength) => {
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", buildContentDisposition(fileName));
+  if (contentLength != null) res.setHeader("Content-Length", contentLength);
+};
+
 // GET /:submissionId/download
-export const downloadSubmissionFile = async (req, res) => {
+export const downloadSubmissionFile = async (req, res, next) => {
   const { submissionId } = req.params;
 
   await submissionService.getSubmissionForViewer(submissionId, req.user);
   const file = await submissionService.getLatestUploadedFile(submissionId);
 
   const safeFileName = file.originalFileName || "project.zip";
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader(
-    "Content-Disposition",
-    `attachment; filename="${encodeURIComponent(safeFileName)}"`,
-  );
+  let r2Error = null;
+  let r2NotFound = false;
 
   // Stream from Cloudflare R2 if available
   if (file.storageKey && (file.storageType === "r2" || r2Service.isR2Configured())) {
+    let r2Download = null;
     try {
-      const { stream, contentLength } = await r2Service.downloadStreamFromR2(file.storageKey);
-      if (contentLength) res.setHeader("Content-Length", contentLength);
-      return stream.pipe(res);
+      r2Download = await r2Service.downloadStreamFromR2(file.storageKey);
     } catch (err) {
+      r2Error = err;
+      r2NotFound =
+        err?.name === "NoSuchKey" ||
+        err?.name === "NotFound" ||
+        err?.$metadata?.httpStatusCode === 404;
       logger.warn(`[download] Failed to stream from R2 (${err.message}), falling back to disk`);
+    }
+
+    if (r2Download?.stream) {
+      setZipDownloadHeaders(res, safeFileName, r2Download.contentLength);
+      try {
+        await pipeline(r2Download.stream, res);
+      } catch (streamErr) {
+        if (
+          streamErr?.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+          req.aborted ||
+          res.writableEnded
+        ) {
+          logger.debug(`[download] Client aborted download for submission ${submissionId}`);
+          return;
+        }
+        logger.error(`[download] R2 stream failed for ${file.storageKey}: ${streamErr.message}`);
+        if (!res.headersSent) {
+          throw new ApiError(
+            503,
+            ERROR_CODES.STORAGE_UNAVAILABLE,
+            "Failed to retrieve file from cloud storage. Please try again later.",
+          );
+        }
+        if (!res.destroyed) res.destroy();
+      }
+      return;
     }
   }
 
   // Guard against missing file on disk (e.g. after container restart/redeploy on ephemeral hosts)
-  try {
-    await fs.access(file.storagePath);
-  } catch {
+  const resolvedPath = file.storagePath ? path.resolve(file.storagePath) : null;
+  let diskAccessible = false;
+  if (resolvedPath) {
+    try {
+      await fs.access(resolvedPath);
+      diskAccessible = true;
+    } catch {
+      diskAccessible = false;
+    }
+  }
+
+  if (!diskAccessible) {
+    if (r2Error && !r2NotFound) {
+      throw new ApiError(
+        503,
+        ERROR_CODES.STORAGE_UNAVAILABLE,
+        "Failed to retrieve file from cloud storage. Please try again later.",
+      );
+    }
     throw ApiError.notFound("File no longer exists on server storage. The submission file may need to be re-uploaded.");
   }
 
-  return res.sendFile(file.storagePath);
+  setZipDownloadHeaders(res, safeFileName);
+  return res.sendFile(resolvedPath, (err) => {
+    if (!err) return;
+    if (!res.headersSent) return next(err);
+    if (err.code !== "ECONNABORTED" && err.code !== "ECANCELED") {
+      logger.error(`[download] Disk sendFile failed for ${resolvedPath}: ${err.message}`);
+    }
+    if (!res.destroyed) res.destroy();
+  });
 };
 
 // GET /:submissionId/structure
